@@ -244,6 +244,18 @@ input,select,textarea{font-family:inherit; color:inherit;}
 .sub-row .inp{flex:1; min-width:0; padding:10px 13px;}
 .sub-x{flex:none; width:34px; height:34px; border-radius:10px; color:var(--sub); font-size:18px; line-height:1;}
 .sub-x:hover{background:#f6f6f7; color:var(--danger);}
+/* 세부 항목 순서 손잡이 */
+.sub-grip{
+  flex:none; width:26px; height:34px; border-radius:9px; color:var(--faint);
+  display:inline-flex; align-items:center; justify-content:center;
+  touch-action:none; cursor:grab; transition:color .12s, background .12s;
+}
+.sub-grip:hover{color:#7a7d82; background:#f0f0f2;}
+.sub-grip:active{cursor:grabbing;}
+.sub-row.drag-src{opacity:.22;}
+.sub-row.drag-src .sub-grip{visibility:hidden;}
+.sub-row.drag-clone{padding:3px 4px;}
+.sub-row.drag-clone .sub-grip{color:#7a7d82;}
 .sub-add{
   display:block; width:100%; margin-top:7px; padding:10px; border-radius:13px;
   border:1.5px dashed var(--line2); color:var(--sub); font-size:13.5px; font-weight:700;
@@ -1711,7 +1723,7 @@ const pillHtml = (cat, sm) => cat
   : '';
 
 // --- 세부 항목 편집기 (할 일 메뉴 · 루틴 폼 공용) ---
-const subRowHtml = s => `<div class="sub-row" data-sid="${esc(s.id)}"><input class="inp sub-inp" value="${esc(s.text)}" placeholder="항목 이름" autocomplete="off" enterkeyhint="next"><button class="sub-x" data-subx aria-label="항목 삭제">×</button></div>`;
+const subRowHtml = s => `<div class="sub-row" data-sid="${esc(s.id)}"><button class="sub-grip" data-subdrag title="드래그해서 순서 변경" aria-label="순서 변경 손잡이" tabindex="-1">${GRIP}</button><input class="inp sub-inp" value="${esc(s.text)}" placeholder="항목 이름" autocomplete="off" enterkeyhint="next"><button class="sub-x" data-subx aria-label="항목 삭제">×</button></div>`;
 const subEditorHtml = list => `<div class="sub-ed" id="sub-ed">${list.map(subRowHtml).join('')}</div><button class="sub-add" data-subadd>+ 항목 추가</button>`;
 function readSubEditor() {
   return [...sheetEl.querySelectorAll('#sub-ed .sub-row')]
@@ -1732,7 +1744,7 @@ function sheetSubs(t, fs) {
   const subs = subsOf(t);
   openSheet(`
     <div class="sh-title">세부 항목</div>
-    <p class="hint">「${esc(t.text)}」 안에서 하나씩 따로 체크할 항목이에요. 전부 체크하면 할 일이 완료되고, 할 일 개수는 그대로 1개예요.</p>
+    <p class="hint">「${esc(t.text)}」 안에서 하나씩 따로 체크할 항목이에요. 전부 체크하면 할 일이 완료되고, 할 일 개수는 그대로 1개예요. 왼쪽 손잡이를 끌면 순서를 바꿀 수 있어요.</p>
     ${subEditorHtml(subs.length ? subs : [{ id: uid(), text: '' }])}
     <div class="row">
       <button class="btn ghostb" data-o="cancel">취소</button>
@@ -2375,7 +2387,9 @@ sheetEl.addEventListener('keydown', e => {
     if (matchMedia('(pointer:coarse)').matches) e.target.blur();
     return;
   }
-  // 세부 항목 입력칸: Enter로 다음 칸(없으면 새 칸), 빈 칸에서 Backspace로 칸 지우기
+  // 세부 항목 입력칸: Enter로 다음 칸(없으면 새 칸)
+  // (빈 칸에서 Backspace로 칸을 지우던 동작은 없앴다. 꾹 누르고 있으면 윗칸 글자까지 연달아 지워지고,
+  //  한글 조합이 끝나는 순간과 겹쳐 엉뚱한 칸이 사라지는 문제가 있었다. 칸 삭제는 × 버튼으로, 빈 칸은 저장할 때 자동으로 빠진다)
   if (e.target.classList && e.target.classList.contains('sub-inp')) {
     if (e.isComposing || e.keyCode === 229) return; // 한글 조합 중의 Enter는 무시
     const row = e.target.closest('.sub-row');
@@ -2384,11 +2398,6 @@ sheetEl.addEventListener('keydown', e => {
       if (!e.target.value.trim()) return;
       const nx = row.nextElementSibling;
       if (nx) nx.querySelector('.sub-inp').focus(); else addSubRow(row);
-    } else if (e.key === 'Backspace' && !e.target.value && row.previousElementSibling) {
-      e.preventDefault();
-      const pv = row.previousElementSibling;
-      row.remove();
-      pv.querySelector('.sub-inp').focus();
     }
     return;
   }
@@ -2954,6 +2963,99 @@ listEl.addEventListener('focusout', e => {
   listEl.addEventListener('pointerup', () => end(false));
   listEl.addEventListener('pointercancel', () => end(true));
   listEl.addEventListener('lostpointercapture', () => end(false));
+})();
+
+// ---------- 세부 항목 편집기: 드래그로 순서 바꾸기 ----------
+// 순서는 화면(DOM) 순서 그대로 저장 버튼을 누를 때 readSubEditor()가 읽어 간다.
+// 시트 안은 스크롤되고 데스크톱에선 transform이 걸려 있어서, 떠 있는 복제본은 body에 붙인다.
+(function setupSubDrag() {
+  let on = false, row = null, clone = null, ed = null;
+  let offY = 0, lastY = 0, sv = 0, raf = 0;
+
+  const rows = () => [...ed.children].filter(el => el.classList.contains('sub-row'));
+  const moveClone = () => { clone.style.top = (lastY - offY) + 'px'; };
+
+  function reposition() {
+    let target = null;
+    for (const r of rows()) {
+      if (r === row) continue;
+      const rc = r.getBoundingClientRect();
+      if (lastY < rc.top + rc.height / 2) { target = r; break; }
+    }
+    if (target) { if (row.nextElementSibling !== target) ed.insertBefore(row, target); }
+    else if (ed.lastElementChild !== row) ed.appendChild(row);
+  }
+
+  // 시트 위·아래 끝으로 끌면 시트를 스크롤
+  function edge() {
+    const rc = sheetEl.getBoundingClientRect();
+    const top = Math.max(rc.top, 0) + 56, bot = Math.min(rc.bottom, window.innerHeight) - 56;
+    if (lastY < top) sv = -Math.min(18, Math.ceil((top - lastY) / 4));
+    else if (lastY > bot) sv = Math.min(18, Math.ceil((lastY - bot) / 4));
+    else sv = 0;
+  }
+  function tick() {
+    raf = 0;
+    if (!on) return;
+    if (sv) { sheetEl.scrollTop += sv; reposition(); }
+    raf = requestAnimationFrame(tick);
+  }
+
+  function start(e, handle) {
+    const r = handle.closest('.sub-row');
+    if (!r || !r.parentElement) return;
+    row = r; ed = r.parentElement;
+    if (rows().length < 2) { row = ed = null; return; }
+    // 입력 중인 칸을 옮기면 브라우저가 포커스를 잃으므로 미리 내려 둔다
+    const ae = document.activeElement;
+    if (ae && ed.contains(ae)) ae.blur();
+
+    const rc = row.getBoundingClientRect();
+    on = true; lastY = e.clientY; offY = e.clientY - rc.top; sv = 0;
+
+    clone = row.cloneNode(true);
+    const ci = clone.querySelector('.sub-inp'), ri = row.querySelector('.sub-inp');
+    if (ci && ri) ci.value = ri.value;   // 입력한 글자는 속성이 아니라 값이라 따로 복사
+    clone.classList.add('drag-clone');
+    clone.style.width = rc.width + 'px';
+    clone.style.left = rc.left + 'px';
+    clone.style.top = rc.top + 'px';
+    document.body.appendChild(clone);
+
+    row.classList.add('drag-src');
+    document.body.classList.add('dnd');
+    try { sheetEl.setPointerCapture(e.pointerId); } catch (_) {}
+    if (navigator.vibrate) { try { navigator.vibrate(8); } catch (_) {} }
+    raf = requestAnimationFrame(tick);
+  }
+
+  function end() {
+    if (!on) return;
+    on = false; sv = 0;
+    if (raf) { cancelAnimationFrame(raf); raf = 0; }
+    if (clone) clone.remove();
+    clone = null;
+    if (row) row.classList.remove('drag-src');
+    document.body.classList.remove('dnd');
+    row = ed = null;
+  }
+
+  sheetEl.addEventListener('pointerdown', e => {
+    if (e.button > 0) return;
+    const h = e.target.closest('[data-subdrag]');
+    if (!h) return;
+    e.preventDefault();
+    start(e, h);
+  });
+  sheetEl.addEventListener('pointermove', e => {
+    if (!on) return;
+    e.preventDefault();
+    lastY = e.clientY;
+    edge(); moveClone(); reposition();
+  });
+  sheetEl.addEventListener('pointerup', end);
+  sheetEl.addEventListener('pointercancel', end);
+  sheetEl.addEventListener('lostpointercapture', end);
 })();
 
 // ---------- 달력 이벤트 ----------
